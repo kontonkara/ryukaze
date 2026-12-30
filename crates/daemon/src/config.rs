@@ -1,7 +1,7 @@
 //! /etc/ryukaze/config.toml. Every key is optional: what's unset, the
 //! daemon leaves alone.
 
-use std::{collections::BTreeMap, fs, io, path::Path};
+use std::{collections::BTreeMap, fmt, fs, io, path::Path};
 
 use anyhow::{Context, Result, bail};
 use ryukaze_core::{
@@ -647,6 +647,8 @@ pub struct Fans {
     pub gpu_follows_cpu: bool,
 
     pub smoothing: Smoothing,
+
+    pub sensors: Vec<FanSensor>,
 }
 
 impl Default for Fans {
@@ -657,6 +659,7 @@ impl Default for Fans {
             adaptive: true,
             gpu_follows_cpu: true,
             smoothing: Smoothing::default(),
+            sensors: Vec::new(),
         }
     }
 }
@@ -671,7 +674,139 @@ impl Fans {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.cpu.is_none() && self.gpu.is_none()
+        self.cpu.is_none() && self.gpu.is_none() && self.sensors.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SensorSource {
+    ThermalZone(String),
+    Hwmon { name: String, label: Option<String> },
+}
+
+impl fmt::Display for SensorSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ThermalZone(ty) => write!(f, "thermal_zone {ty}"),
+            Self::Hwmon {
+                name,
+                label: Some(label),
+            } => write!(f, "hwmon {name} ({label})"),
+            Self::Hwmon { name, label: None } => write!(f, "hwmon {name}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(try_from = "RawFanSensor", into = "RawFanSensor")]
+pub struct FanSensor {
+    pub source: SensorSource,
+    pub fans: Vec<Fan>,
+    pub curve: Curve,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RawFanSensor {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thermal_zone: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hwmon: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fans: Option<Vec<String>>,
+    temps: Vec<u8>,
+    speeds: Vec<u8>,
+}
+
+impl From<FanSensor> for RawFanSensor {
+    fn from(sensor: FanSensor) -> Self {
+        let (thermal_zone, hwmon, label) = match sensor.source {
+            SensorSource::ThermalZone(tz) => (Some(tz), None, None),
+            SensorSource::Hwmon { name, label } => (None, Some(name), label),
+        };
+        let all_fans = sensor.fans.len() == Fan::ALL.len()
+            && Fan::ALL.iter().all(|fan| sensor.fans.contains(fan));
+        let fans = (!all_fans).then(|| sensor.fans.iter().map(ToString::to_string).collect());
+        Self {
+            thermal_zone,
+            hwmon,
+            label,
+            fans,
+            temps: sensor.curve.temps.to_vec(),
+            speeds: sensor.curve.speeds.to_vec(),
+        }
+    }
+}
+
+impl TryFrom<RawFanSensor> for FanSensor {
+    type Error = String;
+
+    fn try_from(raw: RawFanSensor) -> Result<Self, String> {
+        let source = match (raw.thermal_zone, raw.hwmon, raw.label) {
+            (Some(tz), None, None) => {
+                let tz = tz.trim();
+                if tz.is_empty() {
+                    return Err("thermal_zone must not be empty".into());
+                }
+                SensorSource::ThermalZone(tz.to_owned())
+            }
+            (Some(_), None, Some(_)) => {
+                return Err("label is only valid with hwmon".into());
+            }
+            (None, Some(name), label) => {
+                let name = name.trim();
+                if name.is_empty() {
+                    return Err("hwmon must not be empty".into());
+                }
+                let label = match label {
+                    Some(l) => {
+                        let l = l.trim();
+                        if l.is_empty() {
+                            return Err("label must not be empty".into());
+                        }
+                        Some(l.to_owned())
+                    }
+                    None => None,
+                };
+                SensorSource::Hwmon {
+                    name: name.to_owned(),
+                    label,
+                }
+            }
+            (Some(_), Some(_), _) => {
+                return Err("set either thermal_zone or hwmon, not both".into());
+            }
+            (None, None, _) => {
+                return Err("a fan sensor needs thermal_zone or hwmon".into());
+            }
+        };
+
+        let fans = match raw.fans {
+            None => Fan::ALL.to_vec(),
+            Some(names) => {
+                if names.is_empty() {
+                    return Err("fans must not be empty".into());
+                }
+                let mut parsed = Vec::with_capacity(names.len());
+                for name in names {
+                    let fan = Fan::from_name(&name)
+                        .ok_or_else(|| format!("unknown fan {name:?} (expected cpu or gpu)"))?;
+                    if !parsed.contains(&fan) {
+                        parsed.push(fan);
+                    }
+                }
+                parsed
+            }
+        };
+
+        let curve = Curve::new(&raw.temps, &raw.speeds)?;
+        Ok(Self {
+            source,
+            fans,
+            curve,
+        })
     }
 }
 
@@ -785,6 +920,8 @@ pub struct FanChanges {
     pub adaptive: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_follows_cpu: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sensors: Option<Vec<FanSensor>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
@@ -845,6 +982,7 @@ impl Changes {
                 gpu: fans.gpu,
                 adaptive: has("fans.adaptive").then_some(fans.adaptive),
                 gpu_follows_cpu: has("fans.gpu_follows_cpu").then_some(fans.gpu_follows_cpu),
+                sensors: has("fans.sensors").then(|| fans.sensors.clone()),
             },
             cooler_boost: BoostChanges {
                 auto: has("cooler_boost.auto").then_some(boost.auto),
@@ -899,6 +1037,7 @@ impl Changes {
             ("fans.gpu", fans.gpu.is_some()),
             ("fans.adaptive", fans.adaptive.is_some()),
             ("fans.gpu_follows_cpu", fans.gpu_follows_cpu.is_some()),
+            ("fans.sensors", fans.sensors.is_some()),
             ("cooler_boost.auto", boost.auto.is_some()),
             ("cooler_boost.cpu_c", boost.cpu_c.is_some()),
             ("cooler_boost.gpu_c", boost.gpu_c.is_some()),
@@ -998,6 +1137,7 @@ impl Changes {
                 gpu: unless(fans.gpu, &set.fans.gpu),
                 adaptive: unless(fans.adaptive, &set.fans.adaptive),
                 gpu_follows_cpu: unless(fans.gpu_follows_cpu, &set.fans.gpu_follows_cpu),
+                sensors: unless(fans.sensors, &set.fans.sensors),
             },
             cooler_boost: BoostChanges {
                 auto: unless(boost.auto, &set.cooler_boost.auto),
@@ -1821,5 +1961,72 @@ mod tests {
         .unwrap_err();
         assert!(format!("{err:#}").contains("must not fall"), "{err:#}");
         assert!(load("[fans.cpu]\ntemps = [50]\nspeeds = [0]\n").is_err());
+    }
+
+    #[test]
+    fn parses_extra_fan_sensors_and_rejects_bad_ones() {
+        let config = load(
+            r#"
+            [[fans.sensors]]
+            thermal_zone = "SEN3"
+            temps = [42, 45, 48, 51, 55, 60]
+            speeds = [0, 0, 30, 38, 46, 55, 70]
+
+            [[fans.sensors]]
+            hwmon = "spd5118"
+            label = "DIMM"
+            fans = ["cpu"]
+            temps = [50, 55, 60, 65, 70, 75]
+            speeds = [0, 0, 30, 40, 50, 60, 80]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.fans.sensors.len(), 2);
+        assert_eq!(
+            config.fans.sensors[0].source,
+            SensorSource::ThermalZone("SEN3".into())
+        );
+        assert_eq!(config.fans.sensors[0].fans, vec![Fan::Cpu, Fan::Gpu]);
+        assert_eq!(
+            config.fans.sensors[1].source,
+            SensorSource::Hwmon {
+                name: "spd5118".into(),
+                label: Some("DIMM".into()),
+            }
+        );
+        assert_eq!(config.fans.sensors[1].fans, vec![Fan::Cpu]);
+        assert!(!config.fans.is_empty());
+        assert!(config.set.keys().contains(&"fans.sensors".to_owned()));
+
+        let written = toml::to_string(&config.set).unwrap();
+        let reparsed = load(&written).unwrap();
+        assert_eq!(reparsed.fans.sensors, config.fans.sensors);
+
+        let base = "temps = [42, 45, 48, 51, 55, 60]\nspeeds = [0, 0, 30, 38, 46, 55, 70]\n";
+        assert!(load(&format!("[[fans.sensors]]\n{base}")).is_err());
+        assert!(
+            load(&format!(
+                "[[fans.sensors]]\nthermal_zone = \"SEN3\"\nhwmon = \"x\"\n{base}"
+            ))
+            .is_err()
+        );
+        assert!(
+            load(&format!(
+                "[[fans.sensors]]\nthermal_zone = \"SEN3\"\nlabel = \"x\"\n{base}"
+            ))
+            .is_err()
+        );
+        assert!(
+            load(&format!(
+                "[[fans.sensors]]\nthermal_zone = \"SEN3\"\nfans = [\"aux\"]\n{base}"
+            ))
+            .is_err()
+        );
+        assert!(
+            load(&format!(
+                "[[fans.sensors]]\nthermal_zone = \"SEN3\"\nfans = []\n{base}"
+            ))
+            .is_err()
+        );
     }
 }

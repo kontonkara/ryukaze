@@ -4,8 +4,20 @@
 //! as a flat line with a step to full on top, so fans left on their own
 //! (the daemon stopped) still speed up when it gets hot.
 
-use ryukaze_core::fans::{Curve, Fan};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
+
+use ryukaze_core::{
+    AvailableSensor, UNKNOWN_TEMP,
+    fans::{Curve, Fan},
+};
 use serde::Deserialize;
+use tracing::{info, warn};
+
+use crate::config::{FanSensor, SensorSource};
 
 /// Where a curve's first dot sits; dot `i` sits at `temps[i - 1]`. The
 /// window's editor draws them there too.
@@ -54,7 +66,7 @@ impl Default for Smoothing {
 
 /// Exponential smoothing, quicker up than down: a spike barely moves it,
 /// a climb that lasts comes through.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct Smoothed {
     value: Option<f32>,
 }
@@ -105,6 +117,283 @@ pub fn hold(fan: Fan, speed: u8) -> Curve {
         temps: [top - 5, top - 4, top - 3, top - 2, top - 1, top],
         speeds: [speed, speed, speed, speed, speed, speed, 100],
     }
+}
+
+#[derive(Debug)]
+pub struct Sensor {
+    source: SensorSource,
+    fans: Vec<Fan>,
+    curve: Curve,
+    paths: Vec<PathBuf>,
+    warned: bool,
+    smoothed: Smoothed,
+}
+
+impl Sensor {
+    pub fn new(sysfs: &Path, sensor: &FanSensor) -> Self {
+        let paths = resolve_all(sysfs, &sensor.source);
+        let warned = paths.is_empty();
+        if warned {
+            warn!("fan sensor {}: not found under sysfs", sensor.source);
+        }
+        Self {
+            source: sensor.source.clone(),
+            fans: sensor.fans.clone(),
+            curve: sensor.curve,
+            paths,
+            warned,
+            smoothed: Smoothed::default(),
+        }
+    }
+
+    pub fn source(&self) -> &SensorSource {
+        &self.source
+    }
+
+    pub fn fans(&self) -> &[Fan] {
+        &self.fans
+    }
+
+    pub fn carry_smoothing(&mut self, prev: &Self) {
+        self.smoothed = prev.smoothed;
+    }
+
+    pub fn rest(&mut self) {
+        self.smoothed = Smoothed::default();
+    }
+
+    pub fn speed(&mut self, sysfs: &Path, dt: f32, smoothing: &Smoothing) -> Option<f32> {
+        let temp = self.read_c(sysfs)?;
+        let seen = self.smoothed.update(temp, dt, smoothing);
+        Some(speed_at(&self.curve, seen))
+    }
+
+    pub fn peek_c(&self, sysfs: &Path) -> Option<f32> {
+        if !self.paths.is_empty()
+            && let Some(temp) = read_max_c(&self.paths)
+        {
+            return Some(temp);
+        }
+        let paths = resolve_all(sysfs, &self.source);
+        read_max_c(&paths)
+    }
+
+    pub fn to_status(&self, sysfs: &Path) -> ryukaze_core::FanSensor {
+        let (kind, name, label) = match &self.source {
+            SensorSource::ThermalZone(tz) => ("thermal_zone".to_owned(), tz.clone(), String::new()),
+            SensorSource::Hwmon { name, label } => (
+                "hwmon".to_owned(),
+                name.clone(),
+                label.clone().unwrap_or_default(),
+            ),
+        };
+        let temp_c = self.peek_c(sysfs).map(round_temp_c).unwrap_or(UNKNOWN_TEMP);
+        ryukaze_core::FanSensor {
+            kind,
+            name,
+            label,
+            fans: self.fans.iter().map(ToString::to_string).collect(),
+            temps: self.curve.temps.to_vec(),
+            speeds: self.curve.speeds.to_vec(),
+            temp_c,
+        }
+    }
+
+    fn read_c(&mut self, sysfs: &Path) -> Option<f32> {
+        if !self.paths.is_empty()
+            && let Some(temp) = read_max_c(&self.paths)
+        {
+            return Some(temp);
+        }
+        self.paths = resolve_all(sysfs, &self.source);
+        if !self.paths.is_empty()
+            && let Some(temp) = read_max_c(&self.paths)
+        {
+            if self.warned {
+                info!("fan sensor {}: available again", self.source);
+                self.warned = false;
+            }
+            return Some(temp);
+        }
+        self.paths.clear();
+        if !self.warned {
+            warn!("fan sensor {}: unreadable", self.source);
+            self.warned = true;
+        }
+        None
+    }
+}
+
+fn round_temp_c(temp: f32) -> i16 {
+    temp.round().clamp(-273.0, 1000.0) as i16
+}
+
+fn read_max_c(paths: &[PathBuf]) -> Option<f32> {
+    let mut hottest: Option<f32> = None;
+    for path in paths {
+        let temp = read_millic(path)?;
+        hottest = Some(hottest.map_or(temp, |cur| cur.max(temp)));
+    }
+    hottest
+}
+
+pub fn available(sysfs: &Path) -> Vec<AvailableSensor> {
+    let mut found: BTreeMap<(u8, String, String), i16> = BTreeMap::new();
+    let mut insert = |kind_order: u8, name: String, label: String, temp: f32| {
+        let temp_c = round_temp_c(temp);
+        found
+            .entry((kind_order, name, label))
+            .and_modify(|cur| *cur = (*cur).max(temp_c))
+            .or_insert(temp_c);
+    };
+
+    for zone in sorted_dirs(&sysfs.join("class/thermal"), "thermal_zone") {
+        let Ok(ty) = fs::read_to_string(zone.join("type")) else {
+            continue;
+        };
+        let ty = ty.trim();
+        if ty.is_empty() {
+            continue;
+        }
+        if let Some(temp) = read_millic(&zone.join("temp")) {
+            insert(0, ty.to_owned(), String::new(), temp);
+        }
+    }
+
+    for hwmon in sorted_dirs(&sysfs.join("class/hwmon"), "hwmon") {
+        let Ok(name) = fs::read_to_string(hwmon.join("name")) else {
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&hwmon) else {
+            continue;
+        };
+        let mut inputs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("temp") && n.ends_with("_input"))
+            })
+            .collect();
+        inputs.sort();
+        for input in inputs {
+            let Some(temp) = read_millic(&input) else {
+                continue;
+            };
+            let Some(file) = input.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let label_path = hwmon.join(file.replace("_input", "_label"));
+            let label = fs::read_to_string(label_path)
+                .ok()
+                .map(|text| text.trim().to_owned())
+                .filter(|text| !text.is_empty());
+            match label {
+                Some(label) => insert(1, name.to_owned(), label, temp),
+                None if file == "temp1_input" => insert(1, name.to_owned(), String::new(), temp),
+                None => {}
+            }
+        }
+    }
+
+    found
+        .into_iter()
+        .map(|((kind_order, name, label), temp_c)| AvailableSensor {
+            kind: if kind_order == 0 {
+                "thermal_zone".into()
+            } else {
+                "hwmon".into()
+            },
+            name,
+            label,
+            temp_c,
+        })
+        .collect()
+}
+
+fn read_millic(path: &Path) -> Option<f32> {
+    let raw = fs::read_to_string(path).ok()?;
+    let milli: i32 = raw.trim().parse().ok()?;
+    Some(milli as f32 / 1000.0)
+}
+
+fn sorted_dirs(dir: &Path, prefix: &str) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(prefix))
+        })
+        .collect();
+    paths.sort();
+    paths
+}
+
+fn resolve_all(sysfs: &Path, source: &SensorSource) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    match source {
+        SensorSource::ThermalZone(want) => {
+            for zone in sorted_dirs(&sysfs.join("class/thermal"), "thermal_zone") {
+                if fs::read_to_string(zone.join("type")).is_ok_and(|ty| ty.trim() == want) {
+                    let temp = zone.join("temp");
+                    if temp.exists() {
+                        found.push(temp);
+                    }
+                }
+            }
+        }
+        SensorSource::Hwmon { name, label } => {
+            for hwmon in sorted_dirs(&sysfs.join("class/hwmon"), "hwmon") {
+                if !fs::read_to_string(hwmon.join("name")).is_ok_and(|found| found.trim() == name) {
+                    continue;
+                }
+                match label {
+                    None => {
+                        let input = hwmon.join("temp1_input");
+                        if input.exists() {
+                            found.push(input);
+                        }
+                    }
+                    Some(want) => {
+                        let Ok(entries) = fs::read_dir(&hwmon) else {
+                            continue;
+                        };
+                        let mut labels: Vec<PathBuf> = entries
+                            .flatten()
+                            .map(|entry| entry.path())
+                            .filter(|path| {
+                                path.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(|n| n.starts_with("temp") && n.ends_with("_label"))
+                            })
+                            .collect();
+                        labels.sort();
+                        for lbl in labels {
+                            if fs::read_to_string(&lbl).is_ok_and(|text| text.trim() == want)
+                                && let Some(fname) = lbl.file_name().and_then(|n| n.to_str())
+                            {
+                                let input = hwmon.join(fname.replace("_label", "_input"));
+                                if input.exists() {
+                                    found.push(input);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    found
 }
 
 #[cfg(test)]
@@ -166,5 +455,103 @@ mod tests {
                 assert_eq!(curve.speeds[6], 100);
             }
         }
+    }
+
+    #[test]
+    fn extra_sensor_resolves_thermal_zone_and_hwmon() {
+        let dir = tempfile::tempdir().unwrap();
+        let tz = dir.path().join("class/thermal/thermal_zone3");
+        fs::create_dir_all(&tz).unwrap();
+        fs::write(tz.join("type"), "SEN3\n").unwrap();
+        fs::write(tz.join("temp"), "48000\n").unwrap();
+
+        let hw = dir.path().join("class/hwmon/hwmon7");
+        fs::create_dir_all(&hw).unwrap();
+        fs::write(hw.join("name"), "spd5118\n").unwrap();
+        fs::write(hw.join("temp2_label"), "DIMM\n").unwrap();
+        fs::write(hw.join("temp2_input"), "55000\n").unwrap();
+
+        let curve = Curve::new(&[42, 45, 48, 51, 55, 60], &[0, 0, 30, 38, 46, 55, 70]).unwrap();
+        let mut s_tz = Sensor::new(
+            dir.path(),
+            &FanSensor {
+                source: SensorSource::ThermalZone("SEN3".into()),
+                fans: Fan::ALL.to_vec(),
+                curve,
+            },
+        );
+        let smoothing = Smoothing::default();
+        assert_eq!(s_tz.speed(dir.path(), 0.0, &smoothing), Some(38.0));
+
+        fs::remove_dir_all(&tz).unwrap();
+        let tz_moved = dir.path().join("class/thermal/thermal_zone9");
+        fs::create_dir_all(&tz_moved).unwrap();
+        fs::write(tz_moved.join("type"), "SEN3\n").unwrap();
+        fs::write(tz_moved.join("temp"), "42000\n").unwrap();
+        s_tz.rest();
+        assert_eq!(s_tz.speed(dir.path(), 0.0, &smoothing), Some(0.0));
+
+        let mut s_hw = Sensor::new(
+            dir.path(),
+            &FanSensor {
+                source: SensorSource::Hwmon {
+                    name: "spd5118".into(),
+                    label: Some("DIMM".into()),
+                },
+                fans: vec![Fan::Cpu],
+                curve,
+            },
+        );
+        assert_eq!(s_hw.speed(dir.path(), 0.0, &smoothing), Some(55.0));
+
+        let hw2 = dir.path().join("class/hwmon/hwmon8");
+        fs::create_dir_all(&hw2).unwrap();
+        fs::write(hw2.join("name"), "spd5118\n").unwrap();
+        fs::write(hw2.join("temp1_input"), "51000\n").unwrap();
+        fs::write(hw2.join("temp2_input"), "61000\n").unwrap();
+
+        let hw3 = dir.path().join("class/hwmon/hwmon9");
+        fs::create_dir_all(&hw3).unwrap();
+        fs::write(hw3.join("name"), "spd5118\n").unwrap();
+        fs::write(hw3.join("temp1_input"), "57000\n").unwrap();
+
+        let mut s_multi = Sensor::new(
+            dir.path(),
+            &FanSensor {
+                source: SensorSource::Hwmon {
+                    name: "spd5118".into(),
+                    label: None,
+                },
+                fans: Fan::ALL.to_vec(),
+                curve,
+            },
+        );
+        assert_eq!(s_multi.peek_c(dir.path()), Some(57.0));
+        assert_eq!(s_multi.speed(dir.path(), 0.0, &smoothing), Some(61.0));
+
+        let found = available(dir.path());
+        assert_eq!(
+            found,
+            vec![
+                AvailableSensor {
+                    kind: "thermal_zone".into(),
+                    name: "SEN3".into(),
+                    label: String::new(),
+                    temp_c: 42,
+                },
+                AvailableSensor {
+                    kind: "hwmon".into(),
+                    name: "spd5118".into(),
+                    label: String::new(),
+                    temp_c: 57,
+                },
+                AvailableSensor {
+                    kind: "hwmon".into(),
+                    name: "spd5118".into(),
+                    label: "DIMM".into(),
+                    temp_c: 55,
+                },
+            ]
+        );
     }
 }

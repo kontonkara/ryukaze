@@ -114,6 +114,7 @@ pub struct Service {
     /// The CPU's preference the profile applied last asked for, written
     /// again after power-profiles-daemon writes its own.
     epp: Option<String>,
+    super_battery: Option<bool>,
     /// Where the controller's hidraw node is.
     dev: PathBuf,
 }
@@ -137,6 +138,7 @@ struct Adaptive {
     gpu_follows_cpu: bool,
     smoothing: Smoothing,
     temps: [Smoothed; 2],
+    sensors: Vec<adaptive::Sensor>,
     /// The speeds the EC is held at, once worked out.
     targets: [Option<u8>; 2],
     last_tick: Option<Instant>,
@@ -157,6 +159,9 @@ impl Adaptive {
     /// Starts over: smoothing from the next reading, targets worked out anew.
     fn rest(&mut self) {
         self.temps = Default::default();
+        for sensor in &mut self.sensors {
+            sensor.rest();
+        }
         self.targets = [None; 2];
         self.last_tick = None;
     }
@@ -176,11 +181,17 @@ impl Fans {
             warn!("fan curves and rpm: EC RAM unreadable (ec_sys loaded? root?): {err}");
             return None;
         }
+        let sensors = configured
+            .sensors
+            .iter()
+            .map(|sensor| adaptive::Sensor::new(sysfs, sensor))
+            .collect();
         let adaptive = Adaptive {
             on: configured.adaptive,
             gpu_follows_cpu: configured.gpu_follows_cpu,
             smoothing: configured.smoothing,
             temps: Default::default(),
+            sensors,
             targets: [None; 2],
             last_tick: None,
             ticks: 0,
@@ -204,6 +215,26 @@ impl Fans {
             .get(fan)
             .unwrap_or_else(|| self.layout.factory(fan));
         self.adaptive.targets[fan as usize] = None;
+    }
+
+    fn set_sensors(&mut self, sysfs: &Path, sensors: Vec<config::FanSensor>) {
+        let prev = std::mem::take(&mut self.adaptive.sensors);
+        self.adaptive.sensors = sensors
+            .iter()
+            .map(|sensor| {
+                let mut next = adaptive::Sensor::new(sysfs, sensor);
+                if let Some(old) = prev.iter().find(|old| old.source() == &sensor.source) {
+                    next.carry_smoothing(old);
+                }
+                next
+            })
+            .collect();
+        self.adaptive.targets = [None; 2];
+    }
+
+    fn reset_sensors(&mut self, sysfs: &Path) {
+        let configured = self.configured.sensors.clone();
+        self.set_sensors(sysfs, configured);
     }
 
     /// What `fan`'s table should hold.
@@ -324,6 +355,7 @@ impl Service {
             ppd_sync: true,
             ppd_resync: false,
             epp: None,
+            super_battery: None,
             dev: PathBuf::from("/dev"),
         }
     }
@@ -371,6 +403,7 @@ impl Service {
         for err in errors {
             warn!("{err}");
         }
+        self.super_battery = profile.super_battery;
         first.map_or(Ok(()), Err)
     }
 
@@ -463,6 +496,24 @@ impl Service {
         if let Err(err) = self.put_epp() {
             warn!("{err}; leaving it");
             self.epp = None;
+        }
+    }
+
+    fn keep_super_battery(&mut self) {
+        if self.asleep {
+            return;
+        }
+        let Some(want) = self.super_battery else {
+            return;
+        };
+        if let Err(err) = apply(
+            "super_battery",
+            want,
+            || self.ec.super_battery(),
+            |&on| self.ec.set_super_battery(on),
+        ) {
+            warn!("{err}; leaving it");
+            self.super_battery = None;
         }
     }
 
@@ -605,6 +656,9 @@ impl Service {
             if let Some(config::FanCurve(curve)) = curve {
                 report(self.put_fan_curve(fan, curve));
             }
+        }
+        if let Some(sensors) = fans.sensors {
+            report(self.put_fan_sensors(sensors));
         }
         if let Some(on) = fans.adaptive {
             report(self.put_adaptive_fans(on));
@@ -831,6 +885,14 @@ impl Service {
         let fans = self.fans.as_mut().ok_or_else(no_curves)?;
         fans.active[fan as usize] = curve;
         fans.adaptive.targets[fan as usize] = None;
+        self.adapt()?;
+        self.sync_curves()
+    }
+
+    pub fn put_fan_sensors(&mut self, sensors: Vec<config::FanSensor>) -> fdo::Result<()> {
+        let sysfs = self.ec.sysfs().to_path_buf();
+        let fans = self.fans.as_mut().ok_or_else(no_curves)?;
+        fans.set_sensors(&sysfs, sensors);
         self.adapt()?;
         self.sync_curves()
     }
@@ -1351,6 +1413,7 @@ impl Service {
         self.auto_boost();
         self.watch_dgpu();
         self.name_bios_turbo();
+        self.keep_super_battery();
         self.keep_epp();
         adapted
     }
@@ -1455,6 +1518,7 @@ impl Service {
         for err in results.into_iter().flatten().filter_map(Result::err) {
             warn!("{err}");
         }
+        self.super_battery = snapshot.super_battery;
     }
 
     /// One step of the adaptive mode, every couple of seconds: in advanced,
@@ -1490,6 +1554,14 @@ impl Service {
             && let [Some(cpu), gpu] = &mut wanted
         {
             *gpu = Some(gpu.map_or(*cpu, |gpu| gpu.max(*cpu)));
+        }
+        for sensor in &mut adaptive.sensors {
+            if let Some(speed) = sensor.speed(self.ec.sysfs(), dt, &adaptive.smoothing) {
+                for &fan in sensor.fans() {
+                    let slot = &mut wanted[fan as usize];
+                    *slot = Some(slot.map_or(speed, |cur| cur.max(speed)));
+                }
+            }
         }
 
         let mut changed = false;
@@ -1665,6 +1737,14 @@ impl Service {
             gpu_curve: curve(Fan::Gpu),
             adaptive_fans: self.fans.as_ref().map(|fans| fans.adaptive.on),
             gpu_fan_follows_cpu: self.fans.as_ref().map(|fans| fans.adaptive.gpu_follows_cpu),
+            fan_sensors: self.fans.as_ref().map(|fans| {
+                fans.adaptive
+                    .sensors
+                    .iter()
+                    .map(|sensor| sensor.to_status(ec.sysfs()))
+                    .collect()
+            }),
+            available_sensors: self.fans.as_ref().map(|_| adaptive::available(ec.sysfs())),
             auto_cooler_boost: boost.map(|boost| boost.auto),
             cooler_boost_cpu_c: boost.map(|boost| boost.cpu_c),
             cooler_boost_gpu_c: boost.map(|boost| boost.gpu_c),
@@ -1756,6 +1836,7 @@ impl Service {
     /// One of the shift modes in Status; Apex only on AC.
     pub fn set_shift_mode(&mut self, mode: &str) -> fdo::Result<()> {
         self.poke.notify_one();
+        self.super_battery = None;
         let modes = self
             .shift_modes_here()
             .map_err(|e| error("shift_mode", e))?;
@@ -1814,6 +1895,32 @@ impl Service {
         self.adapt()?;
         self.sync_curves()?;
         self.remember(|changes| *changes.fans.curve(fan) = None)
+    }
+
+    pub fn set_fan_sensors(&mut self, sensors: &str) -> fdo::Result<()> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Read {
+            #[serde(default)]
+            sensors: Vec<config::FanSensor>,
+        }
+        let Read { sensors } = toml::from_str(sensors)
+            .map_err(|err| fdo::Error::InvalidArgs(format!("fan sensors: {err}")))?;
+        self.put_fan_sensors(sensors.clone())?;
+        self.remember(|changes| {
+            changes.fans.sensors = (!sensors.is_empty()).then_some(sensors);
+        })
+    }
+
+    pub fn reset_fan_sensors(&mut self) -> fdo::Result<()> {
+        let sysfs = self.ec.sysfs().to_path_buf();
+        self.fans
+            .as_mut()
+            .ok_or_else(no_curves)?
+            .reset_sensors(&sysfs);
+        self.adapt()?;
+        self.sync_curves()?;
+        self.remember(|changes| changes.fans.sensors = None)
     }
 
     /// Whether advanced is adaptive; off, the EC steps through the curves
@@ -2049,6 +2156,7 @@ impl Service {
 
     pub fn set_super_battery(&mut self, on: bool) -> fdo::Result<()> {
         self.poke.notify_one();
+        self.super_battery = None;
         apply(
             "super_battery",
             on,
@@ -2699,6 +2807,119 @@ mod tests {
     }
 
     #[test]
+    fn extra_sensor_raises_fans_when_case_is_hot_and_stays_quiet_when_cool() {
+        let sysfs = alpha17("17KKIMS1.115");
+        set_temp(sysfs.path(), Fan::Cpu, 20);
+        set_temp(sysfs.path(), Fan::Gpu, 20);
+        let tz = sysfs.path().join("class/thermal/thermal_zone3");
+        fs::create_dir_all(&tz).unwrap();
+        fs::write(tz.join("type"), "SEN3\n").unwrap();
+        fs::write(tz.join("temp"), "36000\n").unwrap();
+
+        let case_curve =
+            Curve::new(&[42, 45, 48, 51, 55, 60], &[0, 0, 30, 38, 46, 55, 70]).unwrap();
+        let curves = config::Fans {
+            cpu: Some(FanCurve(
+                Curve::new(&[55, 62, 69, 76, 83, 90], &[20, 20, 35, 44, 58, 75, 100]).unwrap(),
+            )),
+            gpu: Some(FanCurve(
+                Curve::new(&[52, 58, 64, 70, 76, 82], &[20, 20, 35, 44, 58, 75, 100]).unwrap(),
+            )),
+            adaptive: true,
+            gpu_follows_cpu: false,
+            sensors: vec![config::FanSensor {
+                source: config::SensorSource::ThermalZone("SEN3".into()),
+                fans: Fan::ALL.to_vec(),
+                curve: case_curve,
+            }],
+            ..config::Fans::default()
+        };
+        let ec = MsiEc::new(sysfs.path());
+        let firmware = ec.firmware().ok();
+        let fans = Fans::open(sysfs.path(), firmware.as_deref(), curves);
+        let mut service = Service::new(ec, fans, AutoBoost::default(), Vec::new());
+        service.dev = sysfs.path().join("dev");
+
+        service.set_fan_mode("advanced").unwrap();
+        service.adapt().unwrap();
+        assert_eq!(table(sysfs.path(), Fan::Cpu), adaptive::hold(Fan::Cpu, 20));
+        assert_eq!(table(sysfs.path(), Fan::Gpu), adaptive::hold(Fan::Gpu, 20));
+
+        fs::write(tz.join("temp"), "51000\n").unwrap();
+        service.set_fan_mode("auto").unwrap();
+        service.adapt().unwrap();
+        service.set_fan_mode("advanced").unwrap();
+        service.adapt().unwrap();
+        assert_eq!(table(sysfs.path(), Fan::Cpu), adaptive::hold(Fan::Cpu, 46));
+        assert_eq!(table(sysfs.path(), Fan::Gpu), adaptive::hold(Fan::Gpu, 46));
+    }
+
+    #[test]
+    fn set_and_reset_fan_sensors_over_dbus_and_persists_in_config() {
+        let sysfs = alpha17("17KKIMS1.115");
+        set_temp(sysfs.path(), Fan::Cpu, 20);
+        set_temp(sysfs.path(), Fan::Gpu, 20);
+        let tz = sysfs.path().join("class/thermal/thermal_zone3");
+        fs::create_dir_all(&tz).unwrap();
+        fs::write(tz.join("type"), "SEN3\n").unwrap();
+        fs::write(tz.join("temp"), "51000\n").unwrap();
+
+        let state_dir = tempfile::tempdir().unwrap();
+        let mut service = service_with(sysfs.path(), true);
+        service.keep_changes(
+            state::File::new(state_dir.path(), "settings.toml"),
+            config::Changes::default(),
+        );
+        service.set_fan_mode("advanced").unwrap();
+        assert_eq!(service.status().fan_sensors.as_deref(), Some(&[][..]));
+        assert_eq!(
+            service.status().available_sensors,
+            Some(vec![ryukaze_core::AvailableSensor {
+                kind: "thermal_zone".into(),
+                name: "SEN3".into(),
+                label: String::new(),
+                temp_c: 51,
+            }])
+        );
+
+        let toml = "[[sensors]]\nthermal_zone = \"SEN3\"\ntemps = [42, 45, 48, 51, 55, 60]\nspeeds = [0, 0, 30, 38, 46, 55, 70]\n";
+        service.set_fan_sensors(toml).unwrap();
+        assert_eq!(table(sysfs.path(), Fan::Cpu), adaptive::hold(Fan::Cpu, 46));
+        assert_eq!(table(sysfs.path(), Fan::Gpu), adaptive::hold(Fan::Gpu, 46));
+        let reported = service.status().fan_sensors.unwrap();
+        assert_eq!(reported.len(), 1);
+        assert_eq!(reported[0].name, "SEN3");
+        assert_eq!(reported[0].temp_c, 51);
+        assert!(
+            service
+                .read_config()
+                .unwrap()
+                .contains("thermal_zone = \"SEN3\"")
+        );
+
+        let mut restarted = service_with(sysfs.path(), true);
+        restarted.keep_changes(
+            state::File::new(state_dir.path(), "settings.toml"),
+            config::Changes::default(),
+        );
+        assert_eq!(restarted.status().fan_sensors.unwrap().len(), 1);
+
+        service.set_fan_sensors("").unwrap();
+        assert!(service.status().fan_sensors.unwrap().is_empty());
+        assert!(!service.read_config().unwrap().contains("SEN3"));
+
+        service.set_fan_sensors(toml).unwrap();
+        service.reset_fan_sensors().unwrap();
+        assert!(service.status().fan_sensors.unwrap().is_empty());
+
+        assert!(
+            service
+                .set_fan_sensors("[[sensors]]\nunknown = 1\n")
+                .is_err()
+        );
+    }
+
+    #[test]
     fn boosts_when_hot_and_stops_with_the_daemon() {
         let sysfs = alpha17("17KKIMS1.115");
         let ec = MsiEc::new(sysfs.path());
@@ -2926,6 +3147,44 @@ mod tests {
         let own = Some(Epp::Named("balance_power".into()));
         service.apply_profile(&profile(own)).unwrap();
         assert_eq!(epp_now(sysfs.path()).as_deref(), Some("balance_power"));
+    }
+
+    #[test]
+    fn tick_puts_super_battery_back_after_ec_eco_flip() {
+        let sysfs = alpha17("17KKIMS1.115");
+        let mut service = service(sysfs.path());
+        service
+            .set_scenarios(
+                "[[scenarios]]\nname = \"silent\"\nshift_mode = \"eco\"\nsuper_battery = false\n\n[[scenarios]]\nname = \"free\"\nshift_mode = \"eco\"\n",
+            )
+            .unwrap();
+        let sb_path = sysfs.path().join("devices/platform/msi-ec/super_battery");
+
+        service.set_scenario("silent").unwrap();
+        assert_eq!(service.status().super_battery, Some(false));
+
+        fs::write(&sb_path, "on\n").unwrap();
+        service.tick().unwrap();
+        assert_eq!(service.status().super_battery, Some(false));
+
+        service.set_super_battery(true).unwrap();
+        service.tick().unwrap();
+        assert_eq!(service.status().super_battery, Some(true));
+
+        service.set_scenario("free").unwrap();
+        fs::write(&sb_path, "off\n").unwrap();
+        service.tick().unwrap();
+        assert_eq!(service.status().super_battery, Some(false));
+        fs::write(&sb_path, "on\n").unwrap();
+        service.tick().unwrap();
+        assert_eq!(service.status().super_battery, Some(true));
+
+        service.set_scenario("silent").unwrap();
+        fs::remove_file(&sb_path).unwrap();
+        service.tick().unwrap();
+        fs::write(&sb_path, "on\n").unwrap();
+        service.tick().unwrap();
+        assert_eq!(service.status().super_battery, Some(true));
     }
 
     /// The file whole, a key the daemon doesn't know of too, under what
